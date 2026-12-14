@@ -360,7 +360,8 @@ def make_streamable_mp4(file_path):
 # Download Video
 # ============================================================
 
-def download_video(url, quality):
+def download_video(url, quality, progress_callback=None):
+    """Download a video and optionally report real yt-dlp progress events."""
     quality = int(quality)
     print(f"🎯 Requested quality: {quality}p")
 
@@ -375,16 +376,36 @@ def download_video(url, quality):
     qualities = extract_qualities(info)
     available = sorted(qualities.keys())
     if not available:
-        raise RuntimeError("هیچ کیفیت ویدیویی پیدا نشد.")
+        raise RuntimeError("هیچ کیفیتی برای این ویدیو پیدا نشد.")
 
     valid = [h for h in available if h <= quality]
     selected_height = max(valid) if valid else min(available, key=lambda h: abs(h - quality))
     print(f"📺 Selected quality: {selected_height}p")
 
+    def report_progress(data):
+        if not progress_callback:
+            return
+        payload = {
+            "status": data.get("status", "downloading"),
+            "downloaded_bytes": data.get("downloaded_bytes") or data.get("total_bytes") or 0,
+            "total_bytes": data.get("total_bytes") or data.get("total_bytes_estimate") or 0,
+            "speed": data.get("speed") or 0,
+            "eta": data.get("eta"),
+            "filename": data.get("filename") or "",
+        }
+        try:
+            progress_callback(payload)
+        except Exception as callback_error:
+            print("⚠️ Download progress callback failed:", repr(callback_error))
+
     ydl_opts = get_ydl_opts()
     ydl_opts["format"] = build_format_selector(selected_height)
     ydl_opts["postprocessors"] = [{"key": "FFmpegVideoConvertor", "preferedformat": "mp4"}]
     ydl_opts["merge_output_format"] = "mp4"
+    ydl_opts["progress_hooks"] = [report_progress]
+
+    if progress_callback:
+        progress_callback({"status": "starting", "downloaded_bytes": 0, "total_bytes": 0, "speed": 0, "eta": None})
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         ydl.download([url])
@@ -395,5 +416,10 @@ def download_video(url, quality):
     if os.path.getsize(final_file) <= 0:
         raise RuntimeError("فایل دانلود شده خالی است.")
 
-    print(f"✅ Download completed: {final_file} ({format_size(os.path.getsize(final_file))})")
+    file_size = os.path.getsize(final_file)
+    print(f"✅ Download completed: {final_file} ({format_size(file_size)})")
+    if progress_callback:
+        progress_callback({"status": "finished", "downloaded_bytes": file_size, "total_bytes": file_size, "speed": 0, "eta": 0})
+        progress_callback({"status": "processing", "downloaded_bytes": file_size, "total_bytes": file_size, "speed": 0, "eta": None})
+
     return make_streamable_mp4(final_file)
