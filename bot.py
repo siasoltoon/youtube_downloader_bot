@@ -1,8 +1,11 @@
 import os
 import html
 import re
-import boto3
+import time
+import threading
+from pathlib import Path
 
+import boto3
 import telebot
 from telebot import types
 from botocore.client import Config
@@ -11,7 +14,7 @@ from downloader import get_video_data, download_video, get_video_comments
 
 
 # ============================================================
-# Environment
+# Configuration
 # ============================================================
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -40,19 +43,11 @@ for name, value in (
         raise RuntimeError(f"{name} پیدا نشد!")
 
 try:
-    TELEGRAM_DIRECT_VIDEO_LIMIT_MB = float(
-        os.getenv("TELEGRAM_DIRECT_VIDEO_LIMIT_MB", "49.0")
-    )
+    TELEGRAM_DIRECT_VIDEO_LIMIT_MB = float(os.getenv("TELEGRAM_DIRECT_VIDEO_LIMIT_MB", "49.0"))
 except ValueError:
     TELEGRAM_DIRECT_VIDEO_LIMIT_MB = 49.0
 
-
-# ============================================================
-# Telegram / Fil.one
-# ============================================================
-
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
-
 s3 = boto3.client(
     "s3",
     endpoint_url=FILONE_ENDPOINT,
@@ -63,231 +58,381 @@ s3 = boto3.client(
 )
 
 user_data = {}
+active_jobs = set()
+jobs_lock = threading.Lock()
 
 
 # ============================================================
-# Helpers
+# Formatting and UI helpers
 # ============================================================
 
-def escape_text(text):
-    return html.escape(str(text or ""))
+def escape_text(value):
+    return html.escape(str(value or ""))
 
 
 def format_number(value):
     try:
         return f"{int(value):,}"
-    except Exception:
+    except (TypeError, ValueError):
         return str(value or 0)
 
 
-def format_mb(size):
-    return size / 1024 / 1024
+def format_bytes(value):
+    try:
+        value = float(value or 0)
+    except (TypeError, ValueError):
+        return "—"
+    units = ("B", "KB", "MB", "GB", "TB")
+    for unit in units:
+        if value < 1024 or unit == units[-1]:
+            return f"{value:.1f} {unit}" if unit != "B" else f"{value:.0f} B"
+        value /= 1024
+    return "—"
+
+
+def format_speed(value):
+    return f"{format_bytes(value)}/s" if value else "در حال محاسبه…"
+
+
+def format_time(seconds):
+    if seconds is None:
+        return "در حال محاسبه…"
+    try:
+        seconds = max(0, int(seconds))
+    except (TypeError, ValueError):
+        return "در حال محاسبه…"
+    hours, remainder = divmod(seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def progress_bar(percent, width=12):
+    percent = max(0, min(100, float(percent)))
+    filled = int(width * percent / 100)
+    return "🟦" * filled + "⬜" * (width - filled)
+
+
+def main_menu():
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.row(
+        types.InlineKeyboardButton("🎬 دانلود ویدیو", callback_data="menu_download"),
+        types.InlineKeyboardButton("📖 راهنمای استفاده", callback_data="menu_help"),
+    )
+    markup.row(
+        types.InlineKeyboardButton("✨ امکانات ربات", callback_data="menu_features"),
+        types.InlineKeyboardButton("📊 وضعیت سرویس", callback_data="menu_status"),
+    )
+    return markup
+
+
+def help_text():
+    return (
+        "📘 <b>راهنمای استفاده</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "1) لینک ویدیوی YouTube را همین‌جا ارسال کن.\n"
+        "2) اطلاعات ویدیو و کیفیت‌های قابل دریافت نمایش داده می‌شود.\n"
+        "3) کیفیت دلخواهت را انتخاب کن.\n"
+        "4) پیشرفت دانلود، سرعت و زمان تقریبی باقی‌مانده را ببین.\n"
+        "5) پس از آماده‌سازی و آپلود، لینک پخش و دانلود را دریافت می‌کنی.\n\n"
+        "💡 لینک‌های Shorts و لینک معمولی YouTube قابل بررسی هستند.\n"
+        "⚠️ دسترسی به بعضی ویدیوها ممکن است به محدودیت‌های خود YouTube وابسته باشد."
+    )
+
+
+def features_text():
+    return (
+        "✨ <b>امکانات ربات</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🎞 انتخاب کیفیت‌های موجود ویدیو\n"
+        "📥 نمایش درصد و سرعت دانلود\n"
+        "☁️ نمایش درصد و سرعت آپلود\n"
+        "⏱ تخمین زمان باقی‌مانده هر مرحله\n"
+        "▶️ لینک پخش آنلاین\n"
+        "⬇️ لینک دانلود مستقیم\n"
+        "📱 ارسال مستقیم ویدیو در تلگرام برای فایل‌های کوچک‌تر\n"
+        "💬 دریافت کامنت‌ها در صورت پشتیبانی YouTube"
+    )
 
 
 def sanitize_filename(title, quality):
-    """Create a safe, human-readable download filename from the YouTube title."""
     name = str(title or "YouTube Video").strip()
     name = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "_", name)
-    name = re.sub(r"\s+", " ", name).strip(" .")
-    if not name:
-        name = "YouTube Video"
-    # Keep filenames portable across Windows/Android/Linux and avoid excessive length.
-    name = name[:180].rstrip(" .")
-    return f"{name} - {quality}p.mp4"
+    name = re.sub(r"\s+", " ", name).strip(" .") or "YouTube Video"
+    return f"{name[:180].rstrip(' .')} - {quality}p.mp4"
+
+
+def is_youtube_url(url):
+    return bool(re.match(
+        r"^https?://(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)/",
+        url,
+        flags=re.IGNORECASE,
+    ))
 
 
 # ============================================================
-# Upload to Fil.one
+# Live progress reporter
 # ============================================================
 
-def upload_to_filon(file_path, object_name, download_filename):
+class ProgressReporter:
+    """Edits one Telegram status message at a safe, rate-limited interval."""
+
+    def __init__(self, chat_id, message_id, stage, title=""):
+        self.chat_id = chat_id
+        self.message_id = message_id
+        self.stage = stage
+        self.title = title
+        self.last_edit = 0.0
+        self.started_at = time.monotonic()
+        self.lock = threading.Lock()
+
+    def update(self, data, force=False):
+        now = time.monotonic()
+        with self.lock:
+            if not force and now - self.last_edit < 2.5:
+                return
+            self.last_edit = now
+
+        status = data.get("status", self.stage)
+        downloaded = int(data.get("downloaded_bytes") or 0)
+        total = int(data.get("total_bytes") or 0)
+        speed = float(data.get("speed") or 0)
+        eta = data.get("eta")
+
+        if status == "processing":
+            text = (
+                "🛠 <b>مرحله آماده‌سازی ویدیو</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🎞 دانلود انجام شد؛ در حال آماده‌سازی فایل برای پخش روان…"
+            )
+        elif status == "starting":
+            text = (
+                f"📥 <b>در حال شروع دانلود {escape_text(self.title)}</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "🔎 اتصال به YouTube و آماده‌سازی دریافت فایل…"
+            )
+        elif status == "finished":
+            text = (
+                "✅ <b>دانلود ویدیو کامل شد</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📦 حجم فایل: <b>{format_bytes(downloaded)}</b>\n"
+                "🛠 مرحله بعد: آماده‌سازی فایل برای پخش آنلاین"
+            )
+        else:
+            percent = (downloaded / total * 100) if total > 0 else 0
+            elapsed = max(0.1, now - self.started_at)
+            average = downloaded / elapsed
+            eta_text = format_time(eta if eta is not None else ((total - downloaded) / speed if speed > 0 and total else None))
+            total_text = format_bytes(total) if total else "در حال تخمین…"
+            percent_text = f"{percent:.1f}%" if total else "در حال دریافت اطلاعات"
+            text = (
+                "📥 <b>دانلود ویدیو در حال انجام است</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"{progress_bar(percent)} <b>{percent_text}</b>\n"
+                f"📦 دریافت‌شده: <b>{format_bytes(downloaded)}</b> از <b>{total_text}</b>\n"
+                f"🚀 سرعت لحظه‌ای: <b>{format_speed(speed)}</b>\n"
+                f"📈 میانگین سرعت: <b>{format_speed(average)}</b>\n"
+                f"⏳ زمان باقی‌مانده: <b>{eta_text}</b>"
+            )
+
+        try:
+            bot.edit_message_text(
+                text, self.chat_id, self.message_id,
+                parse_mode="HTML", disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            # Telegram may reject identical edits or transient rate-limited edits.
+            print("⚠️ Progress message update skipped:", repr(exc))
+
+
+# ============================================================
+# Fil.one upload with byte-level progress
+# ============================================================
+
+def upload_to_filon(file_path, object_name, download_filename, progress_callback=None):
+    file_size = os.path.getsize(file_path)
+    total_bytes = file_size * 2
+    uploaded_bytes = 0
+    callback_lock = threading.Lock()
+
+    def on_upload(amount):
+        nonlocal uploaded_bytes
+        with callback_lock:
+            uploaded_bytes += int(amount or 0)
+            current = min(uploaded_bytes, total_bytes)
+        if progress_callback:
+            progress_callback({
+                "status": "uploading",
+                "downloaded_bytes": current,
+                "total_bytes": total_bytes,
+                "speed": 0,
+            })
+
     print(f"⬆️ Uploading playback object to Fil.one: {file_path}")
+    if progress_callback:
+        progress_callback({"status": "uploading", "downloaded_bytes": 0, "total_bytes": total_bytes, "speed": 0})
 
     s3.upload_file(
-        file_path,
-        FILONE_BUCKET,
-        object_name,
-        ExtraArgs={
-            "ContentType": "video/mp4",
-            "ContentDisposition": "inline",
-        },
+        file_path, FILONE_BUCKET, object_name,
+        ExtraArgs={"ContentType": "video/mp4", "ContentDisposition": "inline"},
+        Callback=on_upload,
     )
 
     download_object_name = object_name.rsplit("/", 1)[0] + "/download.mp4"
-
     print(f"⬆️ Uploading download object to Fil.one: {download_object_name}")
     s3.upload_file(
-        file_path,
-        FILONE_BUCKET,
-        download_object_name,
+        file_path, FILONE_BUCKET, download_object_name,
         ExtraArgs={
             "ContentType": "application/octet-stream",
             "ContentDisposition": f'attachment; filename="{download_filename}"',
         },
+        Callback=on_upload,
     )
 
     print("✅ UPLOAD SUCCESS")
-    print(f"Bucket: {FILONE_BUCKET}")
-    print(f"Playback object: {object_name}")
-    print(f"Download object: {download_object_name}")
-    print(f"Download filename: {download_filename}")
-
     playback_url = s3.generate_presigned_url(
-        "get_object",
-        Params={
-            "Bucket": FILONE_BUCKET,
-            "Key": object_name,
-        },
+        "get_object", Params={"Bucket": FILONE_BUCKET, "Key": object_name},
         ExpiresIn=FILONE_URL_EXPIRES,
     )
-
     download_url = s3.generate_presigned_url(
-        "get_object",
-        Params={
-            "Bucket": FILONE_BUCKET,
-            "Key": download_object_name,
-        },
+        "get_object", Params={"Bucket": FILONE_BUCKET, "Key": download_object_name},
         ExpiresIn=FILONE_URL_EXPIRES,
     )
-
     if not playback_url or not download_url:
-        raise RuntimeError("Fil.one presigned URL generation failed.")
-
-    print(
-        "🔗 Presigned playback/download URLs generated "
-        f"(expires in {FILONE_URL_EXPIRES}s)"
-    )
+        raise RuntimeError("ساخت لینک دانلود از Fil.one ناموفق بود.")
+    if progress_callback:
+        progress_callback({"status": "finished", "downloaded_bytes": total_bytes, "total_bytes": total_bytes, "speed": 0})
+    print(f"🔗 Presigned URLs generated (expires in {FILONE_URL_EXPIRES}s)")
     return playback_url, download_url
 
 
 # ============================================================
-# Telegram menu
+# Telegram commands and menus
 # ============================================================
 
 def setup_bot_commands():
     bot.set_my_commands([
-        types.BotCommand("start", "شروع ربات"),
-        types.BotCommand("help", "راهنما"),
+        types.BotCommand("start", "منوی اصلی"),
+        types.BotCommand("help", "راهنمای استفاده"),
+        types.BotCommand("status", "وضعیت ربات"),
     ])
-    print("✅ Telegram menu configured.")
-
-
-def main_menu():
-    markup = types.InlineKeyboardMarkup()
-    markup.add(
-        types.InlineKeyboardButton("▶️ شروع", callback_data="menu_start"),
-        types.InlineKeyboardButton("ℹ️ راهنما", callback_data="menu_help"),
-    )
-    return markup
+    print("✅ Professional bot menu configured.")
 
 
 @bot.message_handler(commands=["start"])
 def start(message):
     bot.send_message(
         message.chat.id,
-        "سلام 👋\n\n"
-        "🎬 به ربات دانلود YouTube خوش آمدی.\n\n"
-        "برای شروع روی «▶️ شروع» بزن یا لینک YouTube را ارسال کن.",
+        "🌟 <b>به YouTube Downloader خوش آمدی!</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🎬 ویدیوهای موردنظرت را با کیفیت دلخواه دریافت کن.\n"
+        "⚡ وضعیت دانلود و آپلود را زنده دنبال کن.\n\n"
+        "برای شروع، لینک YouTube را ارسال کن یا از منوی زیر استفاده کن.",
         reply_markup=main_menu(),
+        disable_web_page_preview=True,
     )
 
 
 @bot.message_handler(commands=["help"])
 def help_command(message):
+    bot.send_message(message.chat.id, help_text(), disable_web_page_preview=True)
+
+
+@bot.message_handler(commands=["status"])
+def status_command(message):
+    with jobs_lock:
+        busy = len(active_jobs)
     bot.send_message(
         message.chat.id,
-        "ℹ️ <b>راهنمای ربات</b>\n\n"
-        "1️⃣ لینک YouTube را ارسال کن.\n"
-        "2️⃣ اطلاعات ویدیو نمایش داده می‌شود.\n"
-        "3️⃣ کیفیت موردنظر را انتخاب کن.\n"
-        "4️⃣ ویدیو به فرمت سازگار با پخش آنلاین آماده می‌شود.\n"
-        "5️⃣ لینک پخش آنلاین و لینک دانلود مستقیم ارائه می‌شود.\n\n"
-        "💬 همچنین می‌توانی کامنت‌های ویدیو را مشاهده کنی."
+        "📊 <b>وضعیت سرویس</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "🟢 ربات: فعال\n"
+        f"⚙️ عملیات در حال اجرا: <b>{busy}</b>\n"
+        f"🔗 اعتبار لینک‌های جدید: <b>{format_time(FILONE_URL_EXPIRES)}</b>",
     )
 
 
-@bot.callback_query_handler(func=lambda call: call.data == "menu_start")
-def menu_start(call):
+@bot.callback_query_handler(func=lambda call: call.data.startswith("menu_"))
+def menu_callback(call):
     bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id, "▶️ <b>شروع شد!</b>\n\nلینک YouTube را ارسال کن.")
-
-
-@bot.callback_query_handler(func=lambda call: call.data == "menu_help")
-def menu_help(call):
-    bot.answer_callback_query(call.id)
-    bot.send_message(
-        call.message.chat.id,
-        "ℹ️ <b>راهنما</b>\n\nلینک YouTube را بفرست، سپس کیفیت ویدیو را انتخاب کن.",
-    )
+    if call.data == "menu_download":
+        bot.send_message(call.message.chat.id, "🎬 <b>آماده دریافت لینک هستم.</b>\nلینک ویدیوی YouTube را ارسال کن.")
+    elif call.data == "menu_help":
+        bot.send_message(call.message.chat.id, help_text(), disable_web_page_preview=True)
+    elif call.data == "menu_features":
+        bot.send_message(call.message.chat.id, features_text())
+    elif call.data == "menu_status":
+        with jobs_lock:
+            busy = len(active_jobs)
+        bot.send_message(
+            call.message.chat.id,
+            "📊 <b>وضعیت سرویس</b>\n━━━━━━━━━━━━━━━━━━\n"
+            "🟢 ربات فعال است\n"
+            f"⚙️ عملیات در حال اجرا: <b>{busy}</b>\n"
+            f"🔗 اعتبار لینک جدید: <b>{format_time(FILONE_URL_EXPIRES)}</b>",
+        )
 
 
 # ============================================================
-# Receive YouTube URL
+# Receive and inspect YouTube URL
 # ============================================================
 
-@bot.message_handler(func=lambda message: True)
+@bot.message_handler(content_types=["text"], func=lambda message: True)
 def handle_url(message):
-    if not message.text:
-        bot.send_message(message.chat.id, "❌ لطفاً لینک YouTube ارسال کن.")
+    url = (message.text or "").strip()
+    if not is_youtube_url(url):
+        bot.send_message(message.chat.id, "🔗 لطفاً یک لینک معتبر از YouTube ارسال کن.")
         return
 
-    url = message.text.strip()
-    if not url.startswith(("http://", "https://")):
-        bot.send_message(message.chat.id, "❌ لطفاً لینک معتبر ارسال کن.")
-        return
-
-    status = bot.send_message(message.chat.id, "⏳ در حال دریافت اطلاعات ویدیو...")
-
+    status = bot.send_message(
+        message.chat.id,
+        "🔎 <b>در حال بررسی ویدیو…</b>\n⏳ اطلاعات و کیفیت‌های قابل دریافت در حال استخراج است.",
+    )
     try:
         video_info, quality_data = get_video_data(url)
         if not quality_data:
-            raise RuntimeError("هیچ کیفیتی پیدا نشد.")
+            raise RuntimeError("هیچ کیفیت قابل دریافتی پیدا نشد.")
 
         user_data[message.from_user.id] = {
-            "url": url,
-            "video_info": video_info,
-            "quality_data": quality_data,
+            "url": url, "video_info": video_info, "quality_data": quality_data,
         }
 
-        title = escape_text(video_info["title"])
-        channel = escape_text(video_info["channel"])
+        title = escape_text(video_info.get("title"))
+        channel = escape_text(video_info.get("channel"))
+        duration = escape_text(video_info.get("duration_text"))
         text = (
-            f"🎬 <b>{title}</b>\n\n"
+            "🎬 <b>ویدیو شناسایی شد</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📌 <b>{title}</b>\n"
             f"📺 کانال: {channel}\n"
-            f"👁 بازدید: {format_number(video_info['views'])}\n"
-            f"👍 لایک: {format_number(video_info['likes'])}\n"
-            f"⏱ مدت: {video_info['duration_text']}\n\n"
-            "🎥 <b>کیفیت را انتخاب کن:</b>"
+            f"⏱ مدت زمان: <b>{duration}</b>\n"
+            f"👁 بازدید: <b>{format_number(video_info.get('views'))}</b>\n"
+            f"👍 پسندها: <b>{format_number(video_info.get('likes'))}</b>\n\n"
+            "🎯 <b>کیفیت موردنظرت را انتخاب کن:</b>"
         )
-
         markup = types.InlineKeyboardMarkup(row_width=2)
         buttons = [
             types.InlineKeyboardButton(
-                f"🎥 {item['height']}p • {item['size_text']}",
+                f"🎥 {item['height']}p  ·  {item['size_text']}",
                 callback_data=f"quality:{item['height']}",
             )
             for item in quality_data
         ]
         markup.add(*buttons)
-        markup.add(types.InlineKeyboardButton("💬 مشاهده کامنت‌ها", callback_data="comments"))
-
+        markup.row(types.InlineKeyboardButton("💬 مشاهده کامنت‌ها", callback_data="comments"))
         bot.edit_message_text(
-            text,
-            message.chat.id,
-            status.message_id,
-            reply_markup=markup,
+            text, message.chat.id, status.message_id,
+            reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True,
         )
-
-    except Exception as e:
-        print("❌ Downloader error:", repr(e))
-        try:
-            bot.edit_message_text(
-                "❌ هنگام دریافت اطلاعات ویدیو خطایی رخ داد.",
-                message.chat.id,
-                status.message_id,
-            )
-        except Exception:
-            bot.send_message(message.chat.id, "❌ هنگام دریافت اطلاعات ویدیو خطایی رخ داد.")
+    except Exception as exc:
+        print("❌ Video inspection error:", repr(exc))
+        bot.edit_message_text(
+            "❌ <b>بررسی ویدیو ناموفق بود.</b>\n"
+            "ممکن است YouTube موقتاً درخواست‌ها را محدود کرده باشد یا این ویدیو در دسترس نباشد.\n"
+            "چند لحظه بعد دوباره تلاش کن.",
+            message.chat.id, status.message_id,
+        )
 
 
 # ============================================================
@@ -296,33 +441,23 @@ def handle_url(message):
 
 @bot.callback_query_handler(func=lambda call: call.data == "comments")
 def comments_selected(call):
-    bot.answer_callback_query(call.id, "⏳ در حال دریافت کامنت‌ها...")
+    bot.answer_callback_query(call.id, "⏳ در حال دریافت کامنت‌ها…")
     user = user_data.get(call.from_user.id)
-
     if not user:
-        bot.send_message(
-            call.message.chat.id,
-            "❌ اطلاعات این ویدیو منقضی شده. لطفاً لینک را دوباره ارسال کن.",
-        )
+        bot.send_message(call.message.chat.id, "⚠️ اطلاعات این ویدیو منقضی شده؛ لینک را دوباره ارسال کن.")
         return
 
-    chat_id = call.message.chat.id
-    status = bot.send_message(
-        chat_id,
-        "💬 در حال دریافت کامنت‌های ویدیو...\n⏳ ممکن است کمی طول بکشد.",
-    )
-
+    status = bot.send_message(call.message.chat.id, "💬 <b>در حال دریافت کامنت‌ها…</b>")
     try:
         comments = get_video_comments(user["url"], max_comments=100)
         if not comments:
             bot.edit_message_text(
-                "💬 برای این ویدیو کامنتی دریافت نشد یا YouTube اجازه استخراج کامنت‌ها را نداد.",
-                chat_id,
-                status.message_id,
+                "💬 کامنتی دریافت نشد؛ ممکن است YouTube دسترسی به کامنت‌ها را محدود کرده باشد.",
+                call.message.chat.id, status.message_id,
             )
             return
 
-        output = "💬 <b>کامنت‌های ویدیو</b>\n\n"
+        output = "💬 <b>کامنت‌های ویدیو</b>\n━━━━━━━━━━━━━━━━━━\n\n"
         for index, comment in enumerate(comments, start=1):
             block = (
                 f"<b>{index}. {escape_text(comment['author'])}</b>\n"
@@ -330,150 +465,136 @@ def comments_selected(call):
                 f"❤️ {format_number(comment['likes'])}\n\n"
             )
             if len(output + block) > 3800:
-                bot.send_message(chat_id, output)
+                bot.send_message(call.message.chat.id, output)
                 output = ""
             output += block
-
         if output:
-            bot.send_message(chat_id, output)
-        try:
-            bot.delete_message(chat_id, status.message_id)
-        except Exception:
-            pass
-
-    except Exception as e:
-        print("❌ Comments error:", repr(e))
-        try:
-            bot.edit_message_text("❌ دریافت کامنت‌ها ناموفق بود.", chat_id, status.message_id)
-        except Exception:
-            pass
+            bot.send_message(call.message.chat.id, output)
+        bot.delete_message(call.message.chat.id, status.message_id)
+    except Exception as exc:
+        print("❌ Comments error:", repr(exc))
+        bot.edit_message_text("❌ دریافت کامنت‌ها ناموفق بود.", call.message.chat.id, status.message_id)
 
 
 # ============================================================
-# Quality Selection
+# Download, process and upload
 # ============================================================
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("quality:"))
 def quality_selected(call):
-    quality = call.data.split(":", 1)[1]
-    user = user_data.get(call.from_user.id)
-
+    user_id = call.from_user.id
+    user = user_data.get(user_id)
     if not user:
-        bot.answer_callback_query(call.id, "اطلاعات این درخواست منقضی شده.")
+        bot.answer_callback_query(call.id, "اطلاعات درخواست منقضی شده است.")
         return
 
-    bot.answer_callback_query(call.id)
+    with jobs_lock:
+        if user_id in active_jobs:
+            bot.answer_callback_query(call.id, "یک عملیات برای شما در حال اجراست.")
+            return
+        active_jobs.add(user_id)
+
+    bot.answer_callback_query(call.id, "درخواست ثبت شد؛ عملیات شروع می‌شود.")
     chat_id = call.message.chat.id
-    url = user["url"]
-    status = bot.send_message(chat_id, f"⏳ در حال دانلود و آماده‌سازی {quality}p...")
+    quality = call.data.split(":", 1)[1]
+    title = user["video_info"].get("title") or "YouTube Video"
+    status = bot.send_message(chat_id, "🚀 <b>در حال آماده‌سازی درخواست…</b>")
     file_path = None
 
     try:
-        print("=" * 60)
-        print(f"⬇️ Starting download: {quality}p")
-
-        file_path = download_video(url, quality)
+        download_reporter = ProgressReporter(chat_id, status.message_id, "download", title)
+        file_path = download_video(
+            user["url"], quality,
+            progress_callback=lambda data: download_reporter.update(data),
+        )
         if not file_path or not os.path.exists(file_path):
-            raise FileNotFoundError("Downloaded file not found.")
+            raise FileNotFoundError("فایل دانلودشده پیدا نشد.")
 
         file_size = os.path.getsize(file_path)
-        file_size_mb = format_mb(file_size)
-        print(f"📦 Streamable file size: {file_size_mb:.2f} MB")
+        file_size_mb = file_size / (1024 * 1024)
+        download_reporter.update({"status": "processing", "downloaded_bytes": file_size, "total_bytes": file_size}, force=True)
 
-        bot.edit_message_text(
-            "📥 دانلود و تبدیل انجام شد.\n☁️ در حال آپلود روی سرور امن...",
-            chat_id,
-            status.message_id,
-        )
+        upload_reporter = ProgressReporter(chat_id, status.message_id, "upload", title)
+        upload_reporter.update({
+            "status": "uploading", "downloaded_bytes": 0,
+            "total_bytes": file_size * 2, "speed": 0,
+        }, force=True)
 
-        video_id = user["video_info"].get("video_id") or "video"
-        video_title = user["video_info"].get("title") or video_id
-        download_filename = sanitize_filename(video_title, quality)
+        video_id = user["video_info"].get("video_id") or "youtube_video"
+        filename = sanitize_filename(title, quality)
         object_name = f"telegram-videos/{video_id}/{quality}p.mp4"
         playback_url, download_url = upload_to_filon(
-            file_path,
-            object_name,
-            download_filename,
+            file_path, object_name, filename,
+            progress_callback=lambda data: upload_reporter.update(data),
         )
 
-        # Send native Telegram playback when the file is small enough.
         direct_sent = False
         if file_size_mb <= TELEGRAM_DIRECT_VIDEO_LIMIT_MB:
             try:
-                print(f"📤 Sending native Telegram video ({file_size_mb:.2f} MB)...")
+                upload_reporter.update({
+                    "status": "finished", "downloaded_bytes": file_size * 2,
+                    "total_bytes": file_size * 2,
+                }, force=True)
                 with open(file_path, "rb") as video_file:
                     bot.send_video(
-                        chat_id,
-                        video_file,
+                        chat_id, video_file, supports_streaming=True,
                         caption=(
-                            "▶️ <b>پخش مستقیم ویدیو</b>\n\n"
+                            "▶️ <b>پخش مستقیم در تلگرام</b>\n"
                             f"🎥 کیفیت: <b>{quality}p</b>\n"
-                            f"📦 حجم: <b>{file_size_mb:.2f} MB</b>"
+                            f"📦 حجم: <b>{format_bytes(file_size)}</b>"
                         ),
-                        supports_streaming=True,
                     )
                 direct_sent = True
-                print("✅ Native Telegram playback sent.")
-            except Exception as e:
-                print("⚠️ Native Telegram video send failed; falling back to Fil.one links:", repr(e))
+            except Exception as exc:
+                print("⚠️ Telegram direct video delivery failed:", repr(exc))
 
         markup = types.InlineKeyboardMarkup(row_width=1)
         markup.add(
-            types.InlineKeyboardButton("▶️ پخش آنلاین از Fil.one", url=playback_url),
-            types.InlineKeyboardButton("⬇️ دانلود مستقیم ویدیو", url=download_url),
+            types.InlineKeyboardButton("▶️ پخش آنلاین ویدیو", url=playback_url),
+            types.InlineKeyboardButton("⬇️ دانلود مستقیم فایل", url=download_url),
         )
+        markup.add(types.InlineKeyboardButton("🎬 دانلود ویدیوی دیگر", callback_data="menu_download"))
 
-        if direct_sent:
-            message_text = (
-                "✅ <b>ویدیو آماده است!</b>\n\n"
-                f"🎥 کیفیت: <b>{quality}p</b>\n"
-                f"📦 حجم: <b>{file_size_mb:.2f} MB</b>\n\n"
-                "▶️ ویدیو مستقیماً داخل تلگرام ارسال شد.\n"
-                "⬇️ دکمه دانلود مستقیم، فایل را از Fil.one دریافت می‌کند."
-            )
-        else:
-            message_text = (
-                "✅ <b>ویدیو آماده است!</b>\n\n"
-                f"🎥 کیفیت: <b>{quality}p</b>\n"
-                f"📦 حجم: <b>{file_size_mb:.2f} MB</b>\n\n"
-                "▶️ برای پخش آنلاین از گزینه پخش استفاده کن.\n"
-                "⬇️ برای دریافت فایل از گزینه دانلود مستقیم استفاده کن."
-            )
-
-        bot.send_message(chat_id, message_text, reply_markup=markup)
-
-        try:
-            bot.delete_message(chat_id, status.message_id)
-        except Exception:
-            pass
-
+        result_text = (
+            "🎉 <b>ویدیوی شما آماده است!</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📌 {escape_text(title)}\n"
+            f"🎥 کیفیت: <b>{quality}p</b>\n"
+            f"📦 حجم: <b>{format_bytes(file_size)}</b>\n"
+            f"🔗 اعتبار لینک: <b>{format_time(FILONE_URL_EXPIRES)}</b>\n\n"
+            + ("📱 نسخه‌ای از ویدیو نیز در تلگرام ارسال شد.\n\n" if direct_sent else "")
+            + "از دکمه‌های زیر برای پخش آنلاین یا دانلود فایل استفاده کن."
+        )
+        bot.edit_message_text(
+            result_text, chat_id, status.message_id,
+            reply_markup=markup, parse_mode="HTML", disable_web_page_preview=True,
+        )
         print("✅ Playback and download links sent.")
 
-    except Exception as e:
-        print("❌ Quality processing error:", repr(e))
-        try:
-            bot.edit_message_text(
-                "❌ آماده‌سازی ویدیو ناموفق بود. لطفاً دوباره تلاش کن.",
-                chat_id,
-                status.message_id,
-            )
-        except Exception:
-            bot.send_message(chat_id, "❌ آماده‌سازی ویدیو ناموفق بود. لطفاً دوباره تلاش کن.")
-
+    except Exception as exc:
+        print("❌ Quality processing error:", repr(exc))
+        bot.edit_message_text(
+            "❌ <b>عملیات کامل نشد.</b>\n"
+            "ممکن است YouTube یا سرویس ذخیره‌سازی موقتاً در دسترس نباشد.\n"
+            "لطفاً کمی بعد دوباره تلاش کن.",
+            chat_id, status.message_id,
+        )
     finally:
         if file_path and os.path.exists(file_path):
             try:
                 os.remove(file_path)
                 print(f"🧹 Temporary file removed: {file_path}")
-            except Exception as cleanup_error:
+            except OSError as cleanup_error:
                 print("⚠️ Temporary file cleanup failed:", repr(cleanup_error))
+        with jobs_lock:
+            active_jobs.discard(user_id)
 
 
 # ============================================================
-# Main
+# Entrypoint
 # ============================================================
 
 if __name__ == "__main__":
     setup_bot_commands()
-    print("🤖 YouTube Downloader Bot is running...")
-    bot.infinity_polling(skip_pending=True)
+    print("🤖 YouTube Downloader Bot — Professional UI edition is running...")
+    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
