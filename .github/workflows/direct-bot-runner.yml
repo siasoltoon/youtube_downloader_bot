@@ -1,0 +1,77 @@
+name: Direct Bot Runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Prevent two copies of this direct runner from polling Telegram simultaneously.
+concurrency:
+  group: youtube-downloader-direct-bot
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    name: Run Telegram bot on Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      FILONE_ACCESS_KEY: ${{ secrets.FILONE_ACCESS_KEY }}
+      FILONE_SECRET_KEY: ${{ secrets.FILONE_SECRET_KEY }}
+      FILONE_BUCKET: ${{ secrets.FILONE_BUCKET }}
+      FILONE_ENDPOINT: ${{ secrets.FILONE_ENDPOINT }}
+      FILONE_URL_EXPIRES: ${{ secrets.FILONE_URL_EXPIRES }}
+      YOUTUBE_COOKIES_B64: ${{ secrets.YOUTUBE_COOKIES_B64 }}
+      YOUTUBE_POT_PROVIDER_URL: ${{ secrets.YOUTUBE_POT_PROVIDER_URL }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Validate required configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in BOT_TOKEN FILONE_ACCESS_KEY FILONE_SECRET_KEY FILONE_BUCKET FILONE_ENDPOINT; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing required GitHub Secret: ${name}"
+              exit 1
+            fi
+          done
+          echo "Required configuration is present."
+          echo "Python: $(python --version)"
+          echo "Node: $(node --version)"
+          echo "FFmpeg: $(ffmpeg -version | head -n 1)"
+
+      - name: Check Python syntax
+        run: python -m compileall -q bot.py downloader.py
+
+      - name: Start Telegram bot
+        run: python -u bot.py
