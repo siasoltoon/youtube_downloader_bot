@@ -176,7 +176,7 @@ def is_youtube_url(url):
 # ============================================================
 
 class ProgressReporter:
-    """Edits one Telegram status message at a safe, rate-limited interval."""
+    """Rate-limited Telegram progress UI with measured speed and ETA."""
 
     def __init__(self, chat_id, message_id, stage, title=""):
         self.chat_id = chat_id
@@ -185,20 +185,31 @@ class ProgressReporter:
         self.title = title
         self.last_edit = 0.0
         self.started_at = time.monotonic()
+        self.last_sample_at = self.started_at
+        self.last_sample_bytes = 0
+        self.measured_speed = 0.0
         self.lock = threading.Lock()
 
     def update(self, data, force=False):
         now = time.monotonic()
+        downloaded = int(data.get("downloaded_bytes") or 0)
+        total = int(data.get("total_bytes") or 0)
+        supplied_speed = float(data.get("speed") or 0)
+        eta = data.get("eta")
+        status = data.get("status", self.stage)
+
         with self.lock:
+            sample_elapsed = now - self.last_sample_at
+            if sample_elapsed >= 1.0:
+                sample_speed = max(0, downloaded - self.last_sample_bytes) / sample_elapsed
+                if sample_speed > 0:
+                    self.measured_speed = sample_speed
+                self.last_sample_at = now
+                self.last_sample_bytes = downloaded
+            speed = supplied_speed or self.measured_speed
             if not force and now - self.last_edit < 2.5:
                 return
             self.last_edit = now
-
-        status = data.get("status", self.stage)
-        downloaded = int(data.get("downloaded_bytes") or 0)
-        total = int(data.get("total_bytes") or 0)
-        speed = float(data.get("speed") or 0)
-        eta = data.get("eta")
 
         if status == "processing":
             text = (
@@ -213,24 +224,29 @@ class ProgressReporter:
                 "🔎 اتصال به YouTube و آماده‌سازی دریافت فایل…"
             )
         elif status == "finished":
+            label = "آپلود" if self.stage == "upload" else "دانلود"
             text = (
-                "✅ <b>دانلود ویدیو کامل شد</b>\n"
+                f"✅ <b>{label} کامل شد</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
-                f"📦 حجم فایل: <b>{format_bytes(downloaded)}</b>\n"
-                "🛠 مرحله بعد: آماده‌سازی فایل برای پخش آنلاین"
+                f"📦 حجم منتقل‌شده: <b>{format_bytes(downloaded)}</b>"
             )
         else:
             percent = (downloaded / total * 100) if total > 0 else 0
             elapsed = max(0.1, now - self.started_at)
             average = downloaded / elapsed
-            eta_text = format_time(eta if eta is not None else ((total - downloaded) / speed if speed > 0 and total else None))
+            remaining = max(0, total - downloaded)
+            eta_value = eta if eta is not None else (remaining / speed if speed > 0 and total else None)
+            eta_text = format_time(eta_value)
             total_text = format_bytes(total) if total else "در حال تخمین…"
             percent_text = f"{percent:.1f}%" if total else "در حال دریافت اطلاعات"
+            is_upload = self.stage == "upload"
+            action = "آپلود" if is_upload else "دانلود"
+            icon = "☁️" if is_upload else "📥"
             text = (
-                "📥 <b>دانلود ویدیو در حال انجام است</b>\n"
+                f"{icon} <b>{action} ویدیو در حال انجام است</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
                 f"{progress_bar(percent)} <b>{percent_text}</b>\n"
-                f"📦 دریافت‌شده: <b>{format_bytes(downloaded)}</b> از <b>{total_text}</b>\n"
+                f"📦 منتقل‌شده: <b>{format_bytes(downloaded)}</b> از <b>{total_text}</b>\n"
                 f"🚀 سرعت لحظه‌ای: <b>{format_speed(speed)}</b>\n"
                 f"📈 میانگین سرعت: <b>{format_speed(average)}</b>\n"
                 f"⏳ زمان باقی‌مانده: <b>{eta_text}</b>"
@@ -242,7 +258,6 @@ class ProgressReporter:
                 parse_mode="HTML", disable_web_page_preview=True,
             )
         except Exception as exc:
-            # Telegram may reject identical edits or transient rate-limited edits.
             print("⚠️ Progress message update skipped:", repr(exc))
 
 
