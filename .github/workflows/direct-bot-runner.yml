@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 # Prevent two copies of this direct runner from polling Telegram simultaneously.
 concurrency:
@@ -73,5 +74,24 @@ jobs:
       - name: Check Python syntax
         run: python -m compileall -q bot.py downloader.py
 
-      - name: Start Telegram bot
-        run: python -u bot.py
+      - name: Run Telegram bot for one rotation window
+        id: bot
+        shell: bash
+        run: |
+          set +e
+          timeout --signal=INT --kill-after=60s 330m python -u bot.py
+          status=$?
+          set -e
+          if [[ "$status" -eq 0 || "$status" -eq 124 || "$status" -eq 130 || "$status" -eq 137 || "$status" -eq 143 ]]; then
+            echo "rotate=true" >> "$GITHUB_OUTPUT"
+            echo "Bot process ended with status $status; queueing the next cycle."
+            exit 0
+          fi
+          echo "::error::Bot exited unexpectedly with status $status."
+          exit "$status"
+
+      - name: Queue the next runner cycle
+        if: steps.bot.outputs.rotate == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run direct-bot-runner.yml --ref main
