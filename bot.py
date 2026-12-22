@@ -163,10 +163,21 @@ def sanitize_filename(title, quality):
     return f"{name[:180].rstrip(' .')} - {quality}p.mp4"
 
 
+def extract_youtube_links(text):
+    """Return distinct YouTube URLs found in a Telegram text message."""
+    candidates = re.findall(r"https?://[^\\s<>]+", text or "", flags=re.IGNORECASE)
+    links = []
+    for candidate in candidates:
+        candidate = candidate.strip().rstrip(".,;:!?)]}\\\"'»")
+        if is_youtube_url(candidate) and candidate not in links:
+            links.append(candidate)
+    return links
+
+
 def is_youtube_url(url):
     return bool(re.match(
-        r"^https?://(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)/",
-        url,
+        r"^https?://(?:(?:www|m)\\.)?(?:youtube\\.com|youtu\\.be)/",
+        (url or "").strip(),
         flags=re.IGNORECASE,
     ))
 
@@ -395,11 +406,23 @@ def menu_callback(call):
 
 @bot.message_handler(content_types=["text"], func=lambda message: True)
 def handle_url(message):
-    url = (message.text or "").strip()
-    if not is_youtube_url(url):
+    raw_text = (message.text or "").strip()
+    links = extract_youtube_links(raw_text)
+
+    if not links:
         bot.send_message(message.chat.id, "🔗 لطفاً یک لینک معتبر از YouTube ارسال کن.")
         return
+    if len(links) > 1:
+        bot.send_message(
+            message.chat.id,
+            "⚠️ <b>چند لینک در یک پیام دریافت شد.</b>\n"
+            "برای جلوگیری از ترکیب شدن آدرس‌ها، لطفاً هر بار فقط <b>یک لینک YouTube</b> بفرست.",
+            parse_mode="HTML",
+        )
+        print(f"⚠️ Multiple YouTube URLs rejected: {len(links)} links in one message.")
+        return
 
+    url = links[0]
     status = bot.send_message(
         message.chat.id,
         "🔎 <b>در حال بررسی ویدیو…</b>\n⏳ اطلاعات و کیفیت‌های قابل دریافت در حال استخراج است.",
@@ -444,8 +467,8 @@ def handle_url(message):
         print("❌ Video inspection error:", repr(exc))
         bot.edit_message_text(
             "❌ <b>بررسی ویدیو ناموفق بود.</b>\n"
-            "ممکن است YouTube موقتاً درخواست‌ها را محدود کرده باشد یا این ویدیو در دسترس نباشد.\n"
-            "چند لحظه بعد دوباره تلاش کن.",
+            "ممکن است YouTube دسترسی این ویدیو را محدود کرده باشد یا درخواست موقتاً با خطای 403/429 روبه‌رو شده باشد.\n"
+            "لطفاً کمی بعد دوباره تلاش کن.",
             message.chat.id, status.message_id,
         )
 
