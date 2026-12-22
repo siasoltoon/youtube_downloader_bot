@@ -165,22 +165,22 @@ def sanitize_filename(title, quality):
 
 def extract_youtube_links(text):
     """Return distinct YouTube URLs found in a Telegram text message."""
-    candidates = re.findall(r"https?://[^\\s<>]+", text or "", flags=re.IGNORECASE)
+    candidates = re.findall(r"https?://[^\s<>]+", text or "", flags=re.IGNORECASE)
     links = []
     for candidate in candidates:
-        candidate = candidate.strip().rstrip(".,;:!?)]}\\\"'»")
+        candidate = candidate.strip().rstrip(".,;:!?)]}\"'»")
         if is_youtube_url(candidate) and candidate not in links:
             links.append(candidate)
     return links
 
 
 def is_youtube_url(url):
+    """Check that a URL uses a supported YouTube host."""
     return bool(re.match(
-        r"^https?://(?:(?:www|m)\\.)?(?:youtube\\.com|youtu\\.be)/",
+        r"^https?://(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)/",
         (url or "").strip(),
         flags=re.IGNORECASE,
     ))
-
 
 # ============================================================
 # Live progress reporter
