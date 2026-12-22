@@ -27,7 +27,6 @@ jobs:
       FILONE_ENDPOINT: ${{ secrets.FILONE_ENDPOINT }}
       FILONE_URL_EXPIRES: ${{ secrets.FILONE_URL_EXPIRES }}
       YOUTUBE_COOKIES_B64: ${{ secrets.YOUTUBE_COOKIES_B64 }}
-      YOUTUBE_POT_PROVIDER_URL: ${{ secrets.YOUTUBE_POT_PROVIDER_URL }}
 
     steps:
       - name: Checkout repository
@@ -55,6 +54,19 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+
+      - name: Build BgUtils PO Token script provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          POT_VERSION="$(python -c 'from importlib.metadata import version; print(version("bgutil-ytdlp-pot-provider"))')"
+          echo "Building BgUtils script provider version ${POT_VERSION}"
+          git clone --depth 1 --single-branch --branch "${POT_VERSION}" https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git "$HOME/bgutil-ytdlp-pot-provider"
+          cd "$HOME/bgutil-ytdlp-pot-provider/server"
+          npm ci --no-audit --no-fund
+          npx tsc
+          echo "BgUtils script provider build completed."
+          echo "Provider source: $HOME/bgutil-ytdlp-pot-provider/server"
 
       - name: Validate required configuration
         shell: bash
